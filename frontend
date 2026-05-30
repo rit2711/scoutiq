@@ -1,0 +1,276 @@
+/**
+ * ============================================================
+ *  STEP 1 — DATA PIPELINE
+ *  Sources:
+ *    1. football-data.org  (free API, match results, standings)
+ *    2. transfermarkt-scraper (public community proxy)
+ *    3. API-Football (RapidAPI, player stats per season)
+ *    4. Synthetic form generator (fallback / demo mode)
+ * ============================================================
+ */
+
+// ── CONFIG ────────────────────────────────────────────────────
+export const CONFIG = {
+  // Replace with your own keys (all have free tiers)
+  FOOTBALL_DATA_API_KEY: "demo",          // football-data.org
+  API_FOOTBALL_KEY: "demo",              // rapidapi.com/api-sports
+  USE_MOCK: true,                        // set false when you have real keys
+  TRANSFERMARKT_PROXY: "https://transfermarkt-api.fly.dev",
+  FOOTBALL_DATA_BASE: "https://api.football-data.org/v4",
+};
+
+// ── UTILITY ───────────────────────────────────────────────────
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function safeFetch(url, options = {}, fallback = null) {
+  try {
+    const res = await fetch(url, { ...options, signal: AbortSignal.timeout(8000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } catch (e) {
+    console.warn(`[Pipeline] fetch failed: ${url}`, e.message);
+    return fallback;
+  }
+}
+
+// ── 1. TRANSFERMARKT PLAYER SEARCH ────────────────────────────
+export async function searchPlayer(name) {
+  if (CONFIG.USE_MOCK) return mockSearchPlayer(name);
+  const url = `${CONFIG.TRANSFERMARKT_PROXY}/players/search/${encodeURIComponent(name)}`;
+  const data = await safeFetch(url);
+  if (!data?.results) return [];
+  return data.results.map((p) => ({
+    id: p.id,
+    name: p.name,
+    club: p.club?.name,
+    nationality: p.nationality,
+    age: p.age,
+    position: p.position,
+    marketValue: parseMarketValue(p.marketValue?.value, p.marketValue?.currency),
+    imageUrl: p.profileImage,
+  }));
+}
+
+// ── 2. TRANSFERMARKT VALUE HISTORY ────────────────────────────
+export async function fetchValueHistory(playerId) {
+  if (CONFIG.USE_MOCK) return mockValueHistory(playerId);
+  const url = `${CONFIG.TRANSFERMARKT_PROXY}/players/${playerId}/market_value`;
+  const data = await safeFetch(url);
+  if (!data?.marketValueHistory) return [];
+  return data.marketValueHistory.map((entry) => ({
+    date: entry.date,
+    value: parseMarketValue(entry.value, entry.currency),
+    club: entry.clubName,
+  }));
+}
+
+// ── 3. PLAYER SEASON STATS (API-Football) ─────────────────────
+export async function fetchPlayerStats(playerName, season = "2023") {
+  if (CONFIG.USE_MOCK) return mockPlayerStats(playerName, season);
+  const url = `https://v3.football.api-sports.io/players?search=${encodeURIComponent(playerName)}&season=${season}`;
+  const data = await safeFetch(url, {
+    headers: { "x-rapidapi-key": CONFIG.API_FOOTBALL_KEY, "x-rapidapi-host": "v3.football.api-sports.io" },
+  });
+  if (!data?.response?.[0]) return null;
+  const { player, statistics } = data.response[0];
+  const s = statistics[0];
+  return {
+    id: player.id,
+    name: player.name,
+    age: player.age,
+    nationality: player.nationality,
+    position: s?.games?.position,
+    season,
+    stats: {
+      appearances: s?.games?.appearences || 0,
+      goals: s?.goals?.total || 0,
+      assists: s?.goals?.assists || 0,
+      minutesPlayed: s?.games?.minutes || 0,
+      rating: parseFloat(s?.games?.rating) || null,
+      passAccuracy: s?.passes?.accuracy || null,
+      dribbleSuccess: s?.dribbles?.success || null,
+      tacklesTotal: s?.tackles?.total || null,
+      yellowCards: s?.cards?.yellow || 0,
+      redCards: s?.cards?.red || 0,
+    },
+  };
+}
+
+// ── 4. RECENT MATCH FORM (football-data.org) ──────────────────
+export async function fetchTeamRecentMatches(teamId, limit = 10) {
+  if (CONFIG.USE_MOCK) return mockRecentMatches(teamId, limit);
+  const url = `${CONFIG.FOOTBALL_DATA_BASE}/teams/${teamId}/matches?status=FINISHED&limit=${limit}`;
+  const data = await safeFetch(url, {
+    headers: { "X-Auth-Token": CONFIG.FOOTBALL_DATA_API_KEY },
+  });
+  if (!data?.matches) return [];
+  return data.matches.map((m) => ({
+    date: m.utcDate?.slice(0, 10),
+    homeTeam: m.homeTeam.name,
+    awayTeam: m.awayTeam.name,
+    homeScore: m.score?.fullTime?.home,
+    awayScore: m.score?.fullTime?.away,
+  }));
+}
+
+// ── 5. FULL PLAYER PROFILE AGGREGATION ───────────────────────
+export async function buildPlayerProfile(playerName) {
+  console.log(`[Pipeline] Building profile for: ${playerName}`);
+  const [searchResults, stats] = await Promise.all([
+    searchPlayer(playerName),
+    fetchPlayerStats(playerName),
+  ]);
+
+  if (!searchResults.length) return null;
+  const tmProfile = searchResults[0];
+
+  await delay(300); // respect rate limits
+  const valueHistory = await fetchValueHistory(tmProfile.id);
+
+  return {
+    ...tmProfile,
+    stats,
+    valueHistory,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+// ── 6. ROLLING FORM METRICS (feature engineering preview) ─────
+export function computeRollingForm(matchStats, windows = [5, 10, 38]) {
+  const result = {};
+  for (const w of windows) {
+    const slice = matchStats.slice(-w);
+    if (!slice.length) continue;
+    result[`form_${w}`] = {
+      avgGoals: avg(slice.map((m) => m.goals || 0)),
+      avgAssists: avg(slice.map((m) => m.assists || 0)),
+      avgRating: avg(slice.map((m) => m.rating || 0)),
+      avgMinutes: avg(slice.map((m) => m.minutes || 0)),
+    };
+  }
+  return result;
+}
+
+// ── HELPERS ───────────────────────────────────────────────────
+function avg(arr) {
+  if (!arr.length) return 0;
+  return Math.round((arr.reduce((a, b) => a + b, 0) / arr.length) * 100) / 100;
+}
+
+function parseMarketValue(raw, currency = "€") {
+  if (!raw) return null;
+  const clean = String(raw).replace(/[^0-9.]/g, "");
+  return parseFloat(clean) || null;
+}
+
+// ═════════════════════════════════════════════════════════════
+//  MOCK DATA — realistic, used when USE_MOCK = true
+// ═════════════════════════════════════════════════════════════
+
+function mockSearchPlayer(name) {
+  const players = [
+    { id: "342229", name: "Bukayo Saka",       club: "Arsenal",    age: 22, position: "Right Winger",    marketValue: 150 },
+    { id: "418560", name: "Pedri",             club: "Barcelona",  age: 22, position: "Central Midfield", marketValue: 120 },
+    { id: "580195", name: "Gavi",              club: "Barcelona",  age: 20, position: "Central Midfield", marketValue: 100 },
+    { id: "837129", name: "Jude Bellingham",   club: "Real Madrid",age: 21, position: "Attacking Mid",    marketValue: 180 },
+    { id: "234567", name: "Lamine Yamal",      club: "Barcelona",  age: 17, position: "Right Winger",    marketValue: 130 },
+    { id: "456789", name: "Florian Wirtz",     club: "Bayer Leverkusen", age: 21, position: "Attacking Mid", marketValue: 130 },
+    { id: "112233", name: "Evan Ferguson",     club: "Brighton",   age: 20, position: "Centre Forward",  marketValue: 60 },
+    { id: "998877", name: "Warren Zaïre-Emery",club: "PSG",        age: 18, position: "Central Midfield", marketValue: 50 },
+  ];
+  const q = name.toLowerCase();
+  const match = players.find((p) => p.name.toLowerCase().includes(q)) || players[0];
+  return [match];
+}
+
+function mockValueHistory(playerId) {
+  // Generate 3 years of monthly value data with realistic trajectory
+  const profiles = {
+    "342229": { start: 40, peak: 150, trajectory: "rising" },
+    "837129": { start: 60, peak: 180, trajectory: "rising" },
+    "418560": { start: 50, peak: 120, trajectory: "plateau" },
+    "234567": { start: 15, peak: 130, trajectory: "explosive" },
+  };
+  const p = profiles[playerId] || { start: 20, peak: 80, trajectory: "rising" };
+  const history = [];
+  const months = 36;
+  const startDate = new Date("2022-01-01");
+
+  for (let i = 0; i < months; i++) {
+    const d = new Date(startDate);
+    d.setMonth(d.getMonth() + i);
+    const t = i / (months - 1);
+
+    let value;
+    if (p.trajectory === "explosive") {
+      value = p.start + (p.peak - p.start) * Math.pow(t, 0.4);
+    } else if (p.trajectory === "plateau") {
+      value = t < 0.6
+        ? p.start + (p.peak - p.start) * (t / 0.6)
+        : p.peak - (p.peak - p.start * 1.5) * ((t - 0.6) / 0.4) * 0.15;
+    } else {
+      value = p.start + (p.peak - p.start) * (0.8 * t + 0.2 * Math.sin(t * Math.PI * 3) * 0.1);
+    }
+
+    // Add noise
+    value *= 1 + (Math.random() - 0.5) * 0.06;
+    // Snap to Transfermarkt-style round numbers
+    value = Math.round(value / 5) * 5;
+
+    history.push({
+      date: d.toISOString().slice(0, 10),
+      value: Math.max(p.start, Math.round(value)),
+      club: "Arsenal",
+    });
+  }
+  return history;
+}
+
+function mockPlayerStats(name, season) {
+  const base = {
+    name,
+    age: 21,
+    nationality: "English",
+    position: "Right Winger",
+    season,
+    stats: {
+      appearances: 32 + Math.floor(Math.random() * 6),
+      goals: 14 + Math.floor(Math.random() * 8),
+      assists: 10 + Math.floor(Math.random() * 6),
+      minutesPlayed: 2600 + Math.floor(Math.random() * 300),
+      rating: +(7.2 + Math.random() * 0.8).toFixed(2),
+      passAccuracy: 82 + Math.floor(Math.random() * 10),
+      dribbleSuccess: 60 + Math.floor(Math.random() * 20),
+      tacklesTotal: 30 + Math.floor(Math.random() * 20),
+      yellowCards: Math.floor(Math.random() * 5),
+      redCards: 0,
+    },
+  };
+  return base;
+}
+
+function mockRecentMatches(teamId, limit) {
+  const results = [];
+  for (let i = 0; i < limit; i++) {
+    const d = new Date();
+    d.setDate(d.getDate() - i * 7);
+    results.push({
+      date: d.toISOString().slice(0, 10),
+      homeTeam: "Arsenal",
+      awayTeam: ["Chelsea", "Liverpool", "Man City", "Spurs"][i % 4],
+      homeScore: Math.floor(Math.random() * 4),
+      awayScore: Math.floor(Math.random() * 3),
+    });
+  }
+  return results;
+}
+
+export function mockMatchStats(n = 38) {
+  return Array.from({ length: n }, (_, i) => ({
+    matchday: i + 1,
+    goals: Math.random() < 0.35 ? Math.floor(Math.random() * 3) : 0,
+    assists: Math.random() < 0.3 ? 1 : 0,
+    rating: +(6 + Math.random() * 3).toFixed(1),
+    minutes: 70 + Math.floor(Math.random() * 25),
+  }));
+}
